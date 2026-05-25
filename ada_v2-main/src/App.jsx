@@ -171,7 +171,15 @@ function App() {
 
     // Smoothing and Snapping Refs
     const smoothedCursorPosRef = useRef({ x: 0, y: 0 });
+    const cursorVelocityRef = useRef({ x: 0, y: 0 }); // tracks movement speed for prediction
     const snapStateRef = useRef({ isSnapped: false, element: null, snapPos: { x: 0, y: 0 } });
+    const snapGestureRef = useRef({ 
+        pinchStartTime: 0, 
+        wasPinching: false,
+        middleFingerHistory: [],
+        lastSnapTime: 0
+    });
+    const togglePowerRef = useRef(null); // ref so predictWebcam can call it before it's defined
     const clickCooldownRef = useRef(0);
 
     // Mouse Drag Refs
@@ -834,25 +842,10 @@ function App() {
         if (isHandTrackingEnabledRef.current && handLandmarkerRef.current && videoRef.current.currentTime !== lastVideoTimeRef.current) {
             lastVideoTimeRef.current = videoRef.current.currentTime;
             
-            // Log once every 100 frames to confirm loop is running
-            if (frameCountRef.current % 100 === 0) {
-                console.log("[DEBUG] Tracking loop running. Landmarker:", !!handLandmarkerRef.current);
-            }
-            
             const results = handLandmarkerRef.current.detectForVideo(videoRef.current, startTimeMs);
-
-            // Log every 100 frames to confirm loop is running
-            if (frameCountRef.current % 100 === 0) {
-                console.log("Tracking loop running... Last result:", results.landmarks.length > 0 ? "Hand Found" : "No Hand");
-            }
 
             if (results.landmarks && results.landmarks.length > 0) {
                 const landmarks = results.landmarks[0];
-
-                // Log on first detection
-                if (cursorPos.x === 0 && cursorPos.y === 0) {
-                    console.log("First hand detection!", landmarks);
-                }
 
                 // Index Finger Tip (8)
                 const indexTip = landmarks[8];
@@ -860,65 +853,69 @@ function App() {
                 const thumbTip = landmarks[4];
 
                 // Map to Screen Coords with Sensitivity Scaling
-                // Sensitivity: Map center 50% of camera to 100% of screen.
                 const SENSITIVITY = cursorSensitivityRef.current;
 
                 // Apply camera flip if enabled (horizontal mirror)
                 const rawX = isCameraFlippedRef.current ? (1 - indexTip.x) : indexTip.x;
 
-                // 1. Normalize and Scale X
-                let normX = (rawX - 0.5) * SENSITIVITY + 0.5;
-                // Clamp to [0, 1]
-                normX = Math.max(0, Math.min(1, normX));
-
-                // 2. Normalize and Scale Y
-                let normY = (indexTip.y - 0.5) * SENSITIVITY + 0.5;
-                normY = Math.max(0, Math.min(1, normY));
+                // Normalize and Scale
+                let normX = Math.max(0, Math.min(1, (rawX - 0.5) * SENSITIVITY + 0.5));
+                let normY = Math.max(0, Math.min(1, (indexTip.y - 0.5) * SENSITIVITY + 0.5));
 
                 const targetX = normX * window.innerWidth;
                 const targetY = normY * window.innerHeight;
 
-                // 1. Smoothing (Lerp)
-                // Factor 0.35 = responsive but smooth. Lower = smoother/slower.
-                const lerpFactor = 0.35;
-                smoothedCursorPosRef.current.x = smoothedCursorPosRef.current.x + (targetX - smoothedCursorPosRef.current.x) * lerpFactor;
-                smoothedCursorPosRef.current.y = smoothedCursorPosRef.current.y + (targetY - smoothedCursorPosRef.current.y) * lerpFactor;
+                // Velocity-based smoothing — fast when moving, smooth when still
+                // Step 1: calculate raw velocity (how far target moved this frame)
+                const velX = targetX - smoothedCursorPosRef.current.x;
+                const velY = targetY - smoothedCursorPosRef.current.y;
+                const speed = Math.sqrt(velX * velX + velY * velY);
+
+                // Step 2: adaptive lerp — higher factor when moving fast, lower when still
+                // This gives snappy response to fast gestures + smooth settling when idle
+                const minLerp = 0.25;  // smoothness floor (slow/idle)
+                const maxLerp = 0.75;  // responsiveness ceiling (fast movement)
+                const speedScale = Math.min(speed / 80, 1); // normalize speed 0-80px to 0-1
+                const lerpFactor = minLerp + (maxLerp - minLerp) * speedScale;
+
+                // Step 3: smooth velocity separately for prediction
+                cursorVelocityRef.current.x = cursorVelocityRef.current.x * 0.7 + velX * 0.3;
+                cursorVelocityRef.current.y = cursorVelocityRef.current.y * 0.7 + velY * 0.3;
+
+                // Step 4: apply lerp + small velocity lookahead to reduce perceived lag
+                smoothedCursorPosRef.current.x += velX * lerpFactor + cursorVelocityRef.current.x * 0.1;
+                smoothedCursorPosRef.current.y += velY * lerpFactor + cursorVelocityRef.current.y * 0.1;
 
                 let finalX = smoothedCursorPosRef.current.x;
                 let finalY = smoothedCursorPosRef.current.y;
 
-                // 2. Snap-to-Button Logic
-                const SNAP_THRESHOLD = 70; // Increased for faster cursor
-                const UNSNAP_THRESHOLD = 120; // Increased for stability
+                // Snap-to-Button Logic — only scan DOM every 6 frames to reduce cost
+                const SNAP_THRESHOLD = 70;
+                const UNSNAP_THRESHOLD = 120;
 
                 if (snapStateRef.current.isSnapped) {
-                    // Check if we should unsnap
                     const dist = Math.sqrt(
                         Math.pow(finalX - snapStateRef.current.snapPos.x, 2) +
                         Math.pow(finalY - snapStateRef.current.snapPos.y, 2)
                     );
 
                     if (dist > UNSNAP_THRESHOLD) {
-                        // REMOVE HIGHLIGHT
                         if (snapStateRef.current.element) {
                             snapStateRef.current.element.classList.remove('snap-highlight');
                             snapStateRef.current.element.style.boxShadow = '';
                             snapStateRef.current.element.style.backgroundColor = '';
                             snapStateRef.current.element.style.borderColor = '';
                         }
-
                         snapStateRef.current = { isSnapped: false, element: null, snapPos: { x: 0, y: 0 } };
                     } else {
-                        // Stay snapped
                         finalX = snapStateRef.current.snapPos.x;
                         finalY = snapStateRef.current.snapPos.y;
                     }
-                } else {
-                    // Check if we should snap
-                    // Find all interactive elements
-                    const targets = Array.from(document.querySelectorAll('button, input, select, .draggable'));
+                } else if (frameCountRef.current % 6 === 0) {
+                    // Only scan DOM every 6 frames (~10Hz) instead of every frame (60Hz)
+                    const targets = Array.from(document.querySelectorAll('button, input, select'));
                     let closest = null;
-                    let minDist = Infinity;
+                    let minDist = SNAP_THRESHOLD; // early exit if nothing within threshold
 
                     for (const el of targets) {
                         const rect = el.getBoundingClientRect();
@@ -932,7 +929,7 @@ function App() {
                         }
                     }
 
-                    if (closest && minDist < SNAP_THRESHOLD) {
+                    if (closest) {
                         snapStateRef.current = {
                             isSnapped: true,
                             element: closest.el,
@@ -940,18 +937,23 @@ function App() {
                         };
                         finalX = closest.centerX;
                         finalY = closest.centerY;
-
-                        // SNAP HIGHLIGHT Logic
                         closest.el.classList.add('snap-highlight');
-                        // Add some inline style for the glow if class isn't enough (using imperative for speed)
                         closest.el.style.boxShadow = '0 0 20px rgba(34, 211, 238, 0.6)';
                         closest.el.style.backgroundColor = 'rgba(6, 182, 212, 0.2)';
                         closest.el.style.borderColor = 'rgba(34, 211, 238, 1)';
                     }
                 }
 
-                // Update Cursor Loop
-                setCursorPos({ x: finalX, y: finalY });
+                // Update cursor — direct DOM manipulation instead of React state for zero-lag rendering
+                const cursorEl = document.getElementById('hand-cursor');
+                if (cursorEl) {
+                    cursorEl.style.left = finalX + 'px';
+                    cursorEl.style.top = finalY + 'px';
+                }
+                // Still update React state but throttled to 30Hz for other consumers
+                if (frameCountRef.current % 2 === 0) {
+                    setCursorPos({ x: finalX, y: finalY });
+                }
 
                 // Desktop Control: Emit coordinates to backend (Throttled to ~30Hz)
                 if (isDesktopControlRef.current && frameCountRef.current % 2 === 0) {
@@ -960,45 +962,77 @@ function App() {
 
                 // Trail Logic: Removed per user request
 
-                // Pinch Detection (Distance between Index and Thumb)
+                // ── SNAP GESTURE DETECTION ──────────────────────────────
+                // A snap = middle finger tip rapidly moves away from thumb tip
+                // Pattern: middle-thumb distance goes LOW → HIGH very fast (<200ms)
+                const middleTip = landmarks[12];
+                const middleThumbDist = Math.sqrt(
+                    Math.pow(middleTip.x - thumbTip.x, 2) +
+                    Math.pow(middleTip.y - thumbTip.y, 2)
+                );
+
+                const snapRef = snapGestureRef.current;
+                const snapNow = Date.now();
+
+                // Keep a rolling history of last 8 frames of middle-thumb distance
+                snapRef.middleFingerHistory.push({ dist: middleThumbDist, time: snapNow });
+                if (snapRef.middleFingerHistory.length > 8) {
+                    snapRef.middleFingerHistory.shift();
+                }
+
+                // Detect snap: min dist in history < 0.05 (fingers together)
+                // AND current dist > 0.15 (fingers apart = flick happened)
+                // AND the transition happened within 200ms
+                if (snapRef.middleFingerHistory.length >= 6 && (snapNow - snapRef.lastSnapTime > 1000)) {
+                    const minEntry = snapRef.middleFingerHistory.reduce((a, b) => a.dist < b.dist ? a : b);
+                    const maxEntry = snapRef.middleFingerHistory.reduce((a, b) => a.dist > b.dist ? a : b);
+                    const timeDiff = maxEntry.time - minEntry.time;
+
+                    if (minEntry.dist < 0.05 && maxEntry.dist > 0.15 && timeDiff < 200 && timeDiff > 0) {
+                        // SNAP DETECTED → close APA
+                        snapRef.lastSnapTime = snapNow;
+                        snapRef.middleFingerHistory = []; // reset history
+                        console.log('[SNAP] Snap gesture detected — closing APA');
+                        if (togglePowerRef.current) togglePowerRef.current();
+                    }
+                }
+
+                // ── PINCH = CLICK ────────────────────────────────────────
                 const distance = Math.sqrt(
                     Math.pow(indexTip.x - thumbTip.x, 2) + Math.pow(indexTip.y - thumbTip.y, 2)
                 );
 
-                const PINCH_THRESHOLD = 0.07; // Relaxed threshold for easier clicking
+                const PINCH_THRESHOLD = 0.07;
                 const isPinchNow = distance < PINCH_THRESHOLD;
-                
                 const now = Date.now();
-                if (isPinchNow && !isPinching && (now - clickCooldownRef.current > 500)) {
-                    // Click Triggered
-                    console.log("Click triggered at", finalX, finalY);
-                    clickCooldownRef.current = now; // Set cooldown
 
-                    // Desktop Control: Emit click to backend
-                    if (isDesktopControlRef.current) {
-                        socket.emit('desktop_hand_click');
-                    } else {
-                        // App UI Click Logic - Dispatch pointer events for React compatibility
-                        const el = document.elementFromPoint(finalX, finalY);
-                        if (el) {
-                            const clickable = el.closest('button, input, a, [role="button"], .draggable');
-                            const target = clickable || el;
-                            
-                            const downEvent = new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 1, clientX: finalX, clientY: finalY });
-                            const upEvent = new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 1, clientX: finalX, clientY: finalY });
-                            const clickEvent = new MouseEvent('click', { bubbles: true, cancelable: true, clientX: finalX, clientY: finalY });
-                            
-                            target.dispatchEvent(downEvent);
-                            target.dispatchEvent(upEvent);
-                            target.dispatchEvent(clickEvent);
-                            
-                            // Fallback native click if it has one
-                            if (typeof target.click === 'function' && target.tagName !== 'INPUT' && target.tagName !== 'BUTTON') {
-                                target.click();
+                if (isPinchNow && !snapGestureRef.current.wasPinching) {
+                    snapGestureRef.current.pinchStartTime = now;
+                    snapGestureRef.current.wasPinching = true;
+                }
+
+                if (!isPinchNow && snapGestureRef.current.wasPinching) {
+                    const pinchDuration = now - snapGestureRef.current.pinchStartTime;
+                    snapGestureRef.current.wasPinching = false;
+
+                    if (pinchDuration >= 80 && (now - clickCooldownRef.current > 500)) {
+                        // Pinch held = click
+                        clickCooldownRef.current = now;
+                        if (isDesktopControlRef.current) {
+                            socket.emit('desktop_hand_click');
+                        } else {
+                            const el = document.elementFromPoint(finalX, finalY);
+                            if (el) {
+                                const clickable = el.closest('button, input, a, [role="button"]');
+                                const target = clickable || el;
+                                target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 1, clientX: finalX, clientY: finalY }));
+                                target.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 1, clientX: finalX, clientY: finalY }));
+                                target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: finalX, clientY: finalY }));
                             }
                         }
                     }
                 }
+
                 setIsPinching(isPinchNow);
 
                 // Fist Detection for Gesture-Based Dragging (Popup Windows Only)
@@ -1199,14 +1233,16 @@ function App() {
         if (isConnected) {
             socket.emit('stop_audio');
             setIsConnected(false);
-            setIsMuted(false); // Reset mute state
+            setIsMuted(false);
         } else {
             const index = micDevices.findIndex(d => d.deviceId === selectedMicId);
             socket.emit('start_audio', { device_index: index >= 0 ? index : null });
             setIsConnected(true);
-            setIsMuted(false); // Start unmuted
+            setIsMuted(false);
         }
     };
+    // Keep ref in sync so predictWebcam closure can call it
+    togglePowerRef.current = togglePower;
 
     const toggleMute = () => {
         if (!isConnected) return; // Can't mute if not connected
@@ -1515,11 +1551,13 @@ function App() {
             {/* Hand Cursor - Only show if tracking is enabled */}
             {isVideoOn && isHandTrackingEnabled && (
                 <div
-                    className={`fixed w-6 h-6 border-2 rounded-full pointer-events-none z-[100] transition-transform duration-75 ${isPinching ? 'bg-cyan-400 border-cyan-400 scale-75 shadow-[0_0_15px_rgba(34,211,238,0.8)]' : 'border-cyan-400 shadow-[0_0_10px_rgba(34,211,238,0.3)]'}`}
+                    id="hand-cursor"
+                    className={`fixed w-6 h-6 border-2 rounded-full pointer-events-none z-[100] ${isPinching ? 'bg-cyan-400 border-cyan-400 scale-75 shadow-[0_0_15px_rgba(34,211,238,0.8)]' : 'border-cyan-400 shadow-[0_0_10px_rgba(34,211,238,0.3)]'}`}
                     style={{
                         left: cursorPos.x,
                         top: cursorPos.y,
-                        transform: 'translate(-50%, -50%)'
+                        transform: 'translate(-50%, -50%)',
+                        willChange: 'left, top'
                     }}
                 >
                     {/* Center Dot for precision */}
